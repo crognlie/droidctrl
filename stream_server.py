@@ -10,10 +10,21 @@ import json
 import os
 import re
 import shlex
+import time
+from collections import deque
 from aiohttp import web
 
 SETTINGS_FILE = "/data/stream_settings.json"
 BIT_RATE = os.environ.get("BIT_RATE", "8M")
+
+# Rolling in-memory buffer of raw H.264 so a recent clip can be pulled on
+# demand (e.g. by automator at round end) via GET /clip?seconds=30. Buffering
+# itself costs no extra CPU — screenrecord already runs continuously while
+# any client (including automator's passive stream connection) is attached,
+# so this just retains bytes that were already flowing. Decode/remux only
+# happens when a clip is actually requested.
+CLIP_BUFFER = os.environ.get("CLIP_BUFFER", "true").lower() in ("1", "true")
+CLIP_BUFFER_SECONDS = float(os.environ.get("CLIP_BUFFER_SECONDS", "60"))
 
 SCREEN_W = os.environ.get("SCREEN_W", "0")
 SCREEN_H = os.environ.get("SCREEN_H", "0")
@@ -41,6 +52,8 @@ _last_nonpassive_left: float = 0.0  # monotonic time when most recent non-passiv
 # SPS+PPS bytes from the most recent keyframe; injected into new passive
 # clients so they can start decoding without waiting for the next IDR nudge.
 _cached_headers: bytes = b""
+# Each entry: (monotonic_ts, chunk_bytes, chunk_contains_idr)
+_clip_buffer: deque = deque()
 
 
 # Unified item registry — type is "button", "toggle", or "numeric".
@@ -219,6 +232,35 @@ def _extract_headers(chunk: bytes) -> bytes:
     return bytes(out)
 
 
+def _count_access_units(raw: bytes) -> int:
+    """Count NAL units of type 1 (non-IDR slice) or 5 (IDR slice) — i.e. actual
+    encoded frames. The raw screenrecord elementary stream carries no PTS, so
+    ffmpeg has to guess a framerate when remuxing; guessing wrong makes the
+    saved clip play back at the wrong speed. Counting real frames against our
+    own wall-clock buffer timestamps lets us tell ffmpeg the true framerate."""
+    count = 0
+    i = 0
+    n = len(raw)
+    while i < n - 4:
+        if raw[i:i+4] == b'\x00\x00\x00\x01' and (raw[i+4] & 0x1f) in (1, 5):
+            count += 1
+        i += 1
+    return count
+
+
+def _chunk_has_idr(chunk: bytes) -> bool:
+    """True if chunk contains the start of an IDR (keyframe) NAL unit (type 5).
+    Used to find safe cut points for serving a clip — decoding must start at
+    an IDR or the first frames come out corrupt/undecodable."""
+    i = 0
+    n = len(chunk)
+    while i < n - 4:
+        if chunk[i:i+4] == b'\x00\x00\x00\x01' and (chunk[i+4] & 0x1f) == 5:
+            return True
+        i += 1
+    return False
+
+
 async def broadcaster():
     """Fan out H.264 to all WebSocket clients. One screenrecord per session."""
     global stream_proc, stream_gen, _cached_headers
@@ -264,6 +306,12 @@ async def broadcaster():
                     hdrs = _extract_headers(chunk)
                     if hdrs:
                         _cached_headers = hdrs
+                    if CLIP_BUFFER:
+                        now_ts = time.monotonic()
+                        _clip_buffer.append((now_ts, chunk, _chunk_has_idr(chunk)))
+                        cutoff = now_ts - CLIP_BUFFER_SECONDS
+                        while _clip_buffer and _clip_buffer[0][0] < cutoff:
+                            _clip_buffer.popleft()
                     dead = set()
                     for ws in list(clients):
                         try:
@@ -297,6 +345,69 @@ async def broadcaster():
         except Exception as e:
             print(f"[!] broadcaster: {e}", flush=True)
             await asyncio.sleep(2)
+
+
+async def clip_handler(request):
+    """Serve the last `seconds` of buffered H.264 as an mp4, remuxed
+    (not re-encoded — no decode cost) starting at the nearest keyframe."""
+    if not CLIP_BUFFER:
+        return web.Response(status=404, text="clip buffer disabled (CLIP_BUFFER=false)")
+    try:
+        seconds = float(request.rel_url.query.get("seconds", "30"))
+    except ValueError:
+        return web.Response(status=400, text="invalid seconds")
+    seconds = max(1.0, min(seconds, CLIP_BUFFER_SECONDS))
+
+    buf = list(_clip_buffer)  # snapshot; broadcaster keeps appending concurrently
+    if not buf:
+        return web.Response(status=503, text="buffer empty (no stream yet)")
+
+    now_ts = buf[-1][0]
+    cutoff = now_ts - seconds
+    start_i = next((i for i, (ts, _, _) in enumerate(buf) if ts >= cutoff), 0)
+    # Prefer the first keyframe at/after the requested window; if the GOP is
+    # longer than the window, fall back to the nearest keyframe before it
+    # (clip ends up a bit longer than requested rather than failing).
+    idr_i = next((i for i in range(start_i, len(buf)) if buf[i][2]), None)
+    if idr_i is None:
+        idr_i = next((i for i in range(start_i, -1, -1) if buf[i][2]), None)
+    if idr_i is None:
+        return web.Response(status=503, text="no keyframe in buffer yet")
+
+    # The buffered chunks are split on arbitrary byte boundaries (not NAL
+    # boundaries), so the SPS/PPS that precede this IDR may live in an
+    # earlier, now-evicted chunk. Always prepend the cached headers — a
+    # duplicate SPS/PPS immediately before the real one is harmless.
+    raw = _cached_headers + b"".join(c for _, c, _ in buf[idr_i:])
+
+    # The elementary stream has no PTS, so ffmpeg would otherwise guess a
+    # framerate (seen guessing ~272fps on a real clip that was actually ~10s
+    # of wall-clock content, i.e. it would have played back ~27x too fast).
+    # Derive the true framerate from our own monotonic timestamps instead.
+    real_duration = buf[-1][0] - buf[idr_i][0]
+    frame_count = _count_access_units(raw)
+    fps = frame_count / real_duration if real_duration > 0 and frame_count > 0 else 30.0
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-loglevel", "error",
+            "-r", f"{fps:.3f}", "-f", "h264", "-i", "pipe:0",
+            "-c", "copy", "-movflags", "frag_keyframe+empty_moov",
+            "-f", "mp4", "pipe:1",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        mp4_bytes, err = await asyncio.wait_for(proc.communicate(raw), timeout=20)
+    except Exception as e:
+        return web.Response(status=500, text=f"remux failed: {e}")
+    if proc.returncode != 0 or not mp4_bytes:
+        print(f"[!] clip remux failed rc={proc.returncode}: "
+              f"{err.decode(errors='replace')[:300]}", flush=True)
+        return web.Response(status=500, text="remux failed")
+
+    print(f"[*] clip served: {len(mp4_bytes)/1e6:.1f} MB (~{seconds:.0f}s requested)", flush=True)
+    return web.Response(body=mp4_bytes, content_type="video/mp4")
 
 
 async def reload_handler(request):
@@ -571,6 +682,7 @@ async def on_startup(app):
             print(f"[*] native resolution: {NATIVE_W}x{NATIVE_H}", flush=True)
     except Exception:
         pass
+    print(f"[*] clip buffer: {'on, ' + str(CLIP_BUFFER_SECONDS) + 's' if CLIP_BUFFER else 'off'}", flush=True)
     _bg_tasks = set()
     for coro in (brightness_guardian(), _phone_state_log(), broadcaster()):
         t = asyncio.create_task(coro)
@@ -583,6 +695,7 @@ async def main():
     app.on_startup.append(on_startup)
     app.router.add_get("/", index)
     app.router.add_get("/ws", ws_handler)
+    app.router.add_get("/clip", clip_handler)
     app.router.add_get("/reload",   reload_handler)
     app.router.add_get("/settings", lambda r: web.json_response({
         "bitrate": BIT_RATE, "res_divisor": RES_DIVISOR,
