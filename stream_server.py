@@ -25,6 +25,10 @@ BIT_RATE = os.environ.get("BIT_RATE", "8M")
 # happens when a clip is actually requested.
 CLIP_BUFFER = os.environ.get("CLIP_BUFFER", "true").lower() in ("1", "true")
 CLIP_BUFFER_SECONDS = float(os.environ.get("CLIP_BUFFER_SECONDS", "60"))
+# CRF for the /clip re-encode. Higher = smaller/lower quality. The buffered
+# source is a raw stream-copy at the live bitrate (BIT_RATE, default 8M),
+# which is far more than needed for a saved highlight clip.
+CLIP_ENCODE_CRF = os.environ.get("CLIP_ENCODE_CRF", "28")
 
 SCREEN_W = os.environ.get("SCREEN_W", "0")
 SCREEN_H = os.environ.get("SCREEN_H", "0")
@@ -248,6 +252,41 @@ def _count_access_units(raw: bytes) -> int:
     return count
 
 
+def _find_freeze_cutoff(buf, start_i: int, tail_pad: float = 1.0) -> int:
+    """Return the buffer index to stop the clip at, trimming trailing dead
+    time (e.g. the static post-round stats/retry screen). A frozen screen
+    encodes to near-nothing since there's nothing for H.264 to predict
+    against, so per-chunk byte size in a trailing ~1s window is a cheap
+    proxy for "is anything actually moving" — no decoding needed. Finds the
+    last point where that rate was still near the observed peak (i.e. real
+    motion), then cuts `tail_pad` seconds after it. Falls back to the full
+    buffer if no freeze is detected (rate never drops)."""
+    n = len(buf) - start_i
+    if n <= 1:
+        return len(buf)
+    times = [buf[i][0] for i in range(start_i, len(buf))]
+    sizes = [len(buf[i][1]) for i in range(start_i, len(buf))]
+
+    rates = [0] * n
+    j = 0
+    window_bytes = 0
+    for i in range(n):
+        window_bytes += sizes[i]
+        while times[i] - times[j] > 1.0:
+            window_bytes -= sizes[j]
+            j += 1
+        rates[i] = window_bytes
+
+    peak = max(rates)
+    if peak <= 0:
+        return len(buf)
+    threshold = peak * 0.2
+    last_motion_i = next((i for i in range(n - 1, -1, -1) if rates[i] >= threshold), n - 1)
+
+    cutoff_ts = times[last_motion_i] + tail_pad
+    return next((start_i + i for i in range(n) if times[i] >= cutoff_ts), len(buf))
+
+
 def _chunk_has_idr(chunk: bytes) -> bool:
     """True if chunk contains the start of an IDR (keyframe) NAL unit (type 5).
     Used to find safe cut points for serving a clip — decoding must start at
@@ -374,17 +413,22 @@ async def clip_handler(request):
     if idr_i is None:
         return web.Response(status=503, text="no keyframe in buffer yet")
 
+    # Trim trailing dead time (e.g. the static post-round stats/retry screen)
+    # rather than always serving all the way up to "now" — the request may
+    # land well after the screen went static.
+    end_i = _find_freeze_cutoff(buf, idr_i)
+
     # The buffered chunks are split on arbitrary byte boundaries (not NAL
     # boundaries), so the SPS/PPS that precede this IDR may live in an
     # earlier, now-evicted chunk. Always prepend the cached headers — a
     # duplicate SPS/PPS immediately before the real one is harmless.
-    raw = _cached_headers + b"".join(c for _, c, _ in buf[idr_i:])
+    raw = _cached_headers + b"".join(c for _, c, _ in buf[idr_i:end_i])
 
     # The elementary stream has no PTS, so ffmpeg would otherwise guess a
     # framerate (seen guessing ~272fps on a real clip that was actually ~10s
     # of wall-clock content, i.e. it would have played back ~27x too fast).
     # Derive the true framerate from our own monotonic timestamps instead.
-    real_duration = buf[-1][0] - buf[idr_i][0]
+    real_duration = buf[end_i - 1][0] - buf[idr_i][0]
     frame_count = _count_access_units(raw)
     fps = frame_count / real_duration if real_duration > 0 and frame_count > 0 else 30.0
 
@@ -392,13 +436,17 @@ async def clip_handler(request):
         proc = await asyncio.create_subprocess_exec(
             "ffmpeg", "-loglevel", "error",
             "-r", f"{fps:.3f}", "-f", "h264", "-i", "pipe:0",
-            "-c", "copy", "-movflags", "frag_keyframe+empty_moov",
+            # Re-encode rather than stream-copy: the buffered source is at
+            # the live bitrate (BIT_RATE, default 8M) which is far more than
+            # a saved highlight clip needs.
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", CLIP_ENCODE_CRF,
+            "-pix_fmt", "yuv420p", "-movflags", "frag_keyframe+empty_moov",
             "-f", "mp4", "pipe:1",
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        mp4_bytes, err = await asyncio.wait_for(proc.communicate(raw), timeout=20)
+        mp4_bytes, err = await asyncio.wait_for(proc.communicate(raw), timeout=30)
     except Exception as e:
         return web.Response(status=500, text=f"remux failed: {e}")
     if proc.returncode != 0 or not mp4_bytes:
@@ -406,7 +454,8 @@ async def clip_handler(request):
               f"{err.decode(errors='replace')[:300]}", flush=True)
         return web.Response(status=500, text="remux failed")
 
-    print(f"[*] clip served: {len(mp4_bytes)/1e6:.1f} MB (~{seconds:.0f}s requested)", flush=True)
+    print(f"[*] clip served: {len(mp4_bytes)/1e6:.1f} MB "
+          f"(~{seconds:.0f}s requested, {real_duration:.1f}s after freeze trim)", flush=True)
     return web.Response(body=mp4_bytes, content_type="video/mp4")
 
 
