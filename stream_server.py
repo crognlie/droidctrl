@@ -10,12 +10,19 @@ import json
 import os
 import re
 import shlex
+import shutil
 import time
 from collections import deque
 from aiohttp import web
 
 SETTINGS_FILE = "/data/stream_settings.json"
 BIT_RATE = os.environ.get("BIT_RATE", "8M")
+
+# Whether gnirehtet (phone-side internet reverse tether — see start.sh) is
+# actually running in this container, so a gnirehtet_enabled item can be
+# registered to toggle it on/off without touching the underlying tunnel.
+GNIREHTET_AVAILABLE = (os.environ.get("REVERSE_TETHER", "false").lower() == "true"
+                       and shutil.which("gnirehtet") is not None)
 
 # Rolling in-memory buffer of raw H.264 so a recent clip can be pulled on
 # demand (e.g. by automator at round end) via GET /clip?seconds=30. Buffering
@@ -70,6 +77,11 @@ items: dict[str, dict] = {}
 # decay guardian leaves existing items alone until a heartbeat arrives.
 _last_item_heartbeat: float | None = None
 ITEM_DECAY_SECS = 30
+
+# Items droidctrl registers for its own built-in features (as opposed to
+# ones registered by an external client like automator) — exempt from
+# item_decay_guardian since they aren't tied to automator's liveness.
+_NATIVE_ITEM_IDS = {"gnirehtet_enabled"}
 
 
 def _item_list():
@@ -647,6 +659,8 @@ async def item_set(request):
             return web.Response(status=400)
     else:
         item["state"] = raw.lower() in ("true", "1")
+    if iid == "gnirehtet_enabled":
+        asyncio.create_task(_gnirehtet_toggle(item["state"]))
     _save_settings()
     await _broadcast_item_states()
     return web.Response(status=204)
@@ -662,6 +676,8 @@ async def item_click(request):
         item["state"] = not item["state"]
     elif item["type"] == "button":
         item["state"] = True
+    if iid == "gnirehtet_enabled":
+        asyncio.create_task(_gnirehtet_toggle(item["state"]))
     print(f"[*] item clicked: {iid} → {item['state']}", flush=True)
     _save_settings()
     await _broadcast_item_states()
@@ -679,6 +695,22 @@ async def item_deregister(request):
     return web.Response(status=204)
 
 
+async def _gnirehtet_toggle(enable: bool):
+    """Stop/start the phone-side gnirehtet VPN client without tearing down
+    the relay server this container already has running (see start.sh's
+    gnirehtet_monitor, which uses the same stop-then-start pattern to
+    recover a wedged tunnel)."""
+    cmd = "start" if enable else "stop"
+    try:
+        proc = await asyncio.create_subprocess_shell(
+            f"cd /usr/local/bin && gnirehtet {cmd}",
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        await asyncio.wait_for(proc.wait(), timeout=10)
+        print(f"[*] gnirehtet {cmd} — phone network {'enabled' if enable else 'disabled'}", flush=True)
+    except Exception as e:
+        print(f"[!] gnirehtet {cmd} failed: {e}", flush=True)
+
+
 async def item_heartbeat(request):
     """Automator check-in — resets the decay timer. Called once per poll
     cycle (~1s) by automator's _poll_items(); does not update item state."""
@@ -688,18 +720,22 @@ async def item_heartbeat(request):
 
 
 async def item_decay_guardian():
-    """Clears all registered items if no automator heartbeat arrives for
-    ITEM_DECAY_SECS — a dead/disconnected automator shouldn't leave stale
-    buttons/toggles behind indefinitely."""
+    """Clears externally-registered items if no automator heartbeat arrives
+    for ITEM_DECAY_SECS — a dead/disconnected automator shouldn't leave
+    stale buttons/toggles behind indefinitely. Items droidctrl registers
+    for itself (_NATIVE_ITEM_IDS) don't depend on automator and are left
+    alone."""
     global _last_item_heartbeat
     while True:
         await asyncio.sleep(1)
+        stale = [iid for iid in items if iid not in _NATIVE_ITEM_IDS]
         if (_last_item_heartbeat is not None
                 and time.monotonic() - _last_item_heartbeat > ITEM_DECAY_SECS
-                and items):
+                and stale):
             print(f"[!] no automator heartbeat for {ITEM_DECAY_SECS}s — clearing "
-                  f"{len(items)} item(s)", flush=True)
-            items.clear()
+                  f"{len(stale)} item(s)", flush=True)
+            for iid in stale:
+                del items[iid]
             _last_item_heartbeat = None
             _save_settings()
             await _broadcast_item_list()
@@ -764,6 +800,10 @@ async def on_startup(app):
     except Exception:
         pass
     print(f"[*] clip buffer: {'on, ' + str(CLIP_BUFFER_SECONDS) + 's' if CLIP_BUFFER else 'off'}", flush=True)
+    if GNIREHTET_AVAILABLE and "gnirehtet_enabled" not in items:
+        items["gnirehtet_enabled"] = {"type": "toggle", "desc": "Phone network (gnirehtet)",
+                                       "state": True, "order": 5}
+        _save_settings()
     _bg_tasks = set()
     for coro in (brightness_guardian(), _phone_state_log(), broadcaster(), item_decay_guardian()):
         t = asyncio.create_task(coro)
