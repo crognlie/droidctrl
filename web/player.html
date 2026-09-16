@@ -371,8 +371,11 @@ ressel.addEventListener('change', () => {
 const toggleModal    = document.getElementById('toggle-modal');
 const modalList      = document.getElementById('toggle-modal-list');
 
-// Gear button → open modal
-document.getElementById('gear-btn').addEventListener('click', openToggleModal);
+// Gear button → open modal, or close it if already open
+document.getElementById('gear-btn').addEventListener('click', () => {
+  if (toggleModal.classList.contains('open')) closeToggleModal();
+  else openToggleModal();
+});
 document.getElementById('toggle-modal-bg').addEventListener('click', closeToggleModal);
 document.getElementById('modal-close').addEventListener('click', closeToggleModal);
 document.addEventListener('keydown', e => {
@@ -381,7 +384,10 @@ document.addEventListener('keydown', e => {
 
 // Stream settings modal
 const streamModal = document.getElementById('stream-modal');
-document.getElementById('stream-btn').addEventListener('click', () => streamModal.classList.add('open'));
+document.getElementById('stream-btn').addEventListener('click', () => {
+  if (streamModal.classList.contains('open')) closeStreamModal();
+  else streamModal.classList.add('open');
+});
 document.getElementById('stream-modal-close').addEventListener('click', closeStreamModal);
 document.getElementById('stream-modal-bg').addEventListener('click', closeStreamModal);
 function closeStreamModal() { streamModal.classList.remove('open'); }
