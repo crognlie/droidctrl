@@ -65,6 +65,12 @@ _clip_buffer: deque = deque()
 # numeric:       {type, desc, value (float), order, preserve_state}
 items: dict[str, dict] = {}
 
+# Last time an automator checked in via /item/heartbeat. None means no
+# automator has ever connected (or one hasn't since the last decay), so the
+# decay guardian leaves existing items alone until a heartbeat arrives.
+_last_item_heartbeat: float | None = None
+ITEM_DECAY_SECS = 30
+
 
 def _item_list():
     return sorted([
@@ -673,6 +679,32 @@ async def item_deregister(request):
     return web.Response(status=204)
 
 
+async def item_heartbeat(request):
+    """Automator check-in — resets the decay timer. Called once per poll
+    cycle (~1s) by automator's _poll_items(); does not update item state."""
+    global _last_item_heartbeat
+    _last_item_heartbeat = time.monotonic()
+    return web.Response(status=204)
+
+
+async def item_decay_guardian():
+    """Clears all registered items if no automator heartbeat arrives for
+    ITEM_DECAY_SECS — a dead/disconnected automator shouldn't leave stale
+    buttons/toggles behind indefinitely."""
+    global _last_item_heartbeat
+    while True:
+        await asyncio.sleep(1)
+        if (_last_item_heartbeat is not None
+                and time.monotonic() - _last_item_heartbeat > ITEM_DECAY_SECS
+                and items):
+            print(f"[!] no automator heartbeat for {ITEM_DECAY_SECS}s — clearing "
+                  f"{len(items)} item(s)", flush=True)
+            items.clear()
+            _last_item_heartbeat = None
+            _save_settings()
+            await _broadcast_item_list()
+
+
 async def item_states(request):
     return web.json_response({iid: i["state"] for iid, i in items.items()})
 
@@ -733,7 +765,7 @@ async def on_startup(app):
         pass
     print(f"[*] clip buffer: {'on, ' + str(CLIP_BUFFER_SECONDS) + 's' if CLIP_BUFFER else 'off'}", flush=True)
     _bg_tasks = set()
-    for coro in (brightness_guardian(), _phone_state_log(), broadcaster()):
+    for coro in (brightness_guardian(), _phone_state_log(), broadcaster(), item_decay_guardian()):
         t = asyncio.create_task(coro)
         _bg_tasks.add(t)
         t.add_done_callback(_bg_tasks.discard)
@@ -755,6 +787,7 @@ async def main():
     app.router.add_get("/item/set",        item_set)
     app.router.add_get("/item/click",      item_click)
     app.router.add_get("/item/deregister", item_deregister)
+    app.router.add_get("/item/heartbeat",  item_heartbeat)
     app.router.add_get("/item/states",     item_states)
     app.router.add_get("/item/list",       item_list)
     app.router.add_get("/keyevent", keyevent_handler)
