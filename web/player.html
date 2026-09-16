@@ -371,11 +371,6 @@ ressel.addEventListener('change', () => {
 const toggleModal    = document.getElementById('toggle-modal');
 const modalList      = document.getElementById('toggle-modal-list');
 
-// Gear button → open modal, or close it if already open
-document.getElementById('gear-btn').addEventListener('click', () => {
-  if (toggleModal.classList.contains('open')) closeToggleModal();
-  else openToggleModal();
-});
 document.getElementById('toggle-modal-bg').addEventListener('click', closeToggleModal);
 document.getElementById('modal-close').addEventListener('click', closeToggleModal);
 document.addEventListener('keydown', e => {
@@ -384,10 +379,6 @@ document.addEventListener('keydown', e => {
 
 // Stream settings modal
 const streamModal = document.getElementById('stream-modal');
-document.getElementById('stream-btn').addEventListener('click', () => {
-  if (streamModal.classList.contains('open')) closeStreamModal();
-  else streamModal.classList.add('open');
-});
 document.getElementById('stream-modal-close').addEventListener('click', closeStreamModal);
 document.getElementById('stream-modal-bg').addEventListener('click', closeStreamModal);
 function closeStreamModal() { streamModal.classList.remove('open'); }
@@ -529,6 +520,20 @@ setInterval(async () => {
 sidebar.addEventListener('click', e => {
   const btn = e.target.closest('.nav-btn');
   if (!btn) return;
+  if (btn.id === 'gear-btn') {
+    const wasOpen = toggleModal.classList.contains('open');
+    closeToggleModal();
+    closeStreamModal();
+    if (!wasOpen) openToggleModal();
+    return;
+  }
+  if (btn.id === 'stream-btn') {
+    const wasOpen = streamModal.classList.contains('open');
+    closeToggleModal();
+    closeStreamModal();
+    if (!wasOpen) streamModal.classList.add('open');
+    return;
+  }
   closeToggleModal();
   closeStreamModal();
   if (btn.dataset.kc) {
