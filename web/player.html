@@ -682,10 +682,10 @@ function tickStats() {
   const jitter = calcJitter();
   const queue  = decoder.decodeQueueSize ?? 0;
 
-  // Compact status bar: "x.xmb NNms jit"
+  // Compact status bar: "x.xmb NNms jit · qN"
   const bwMb   = (avgBw * 8 / 1e6).toFixed(1);
   const jitPart = jitter !== null ? ` · ${jitter.toFixed(0)}ms jit` : '';
-  stattext.textContent = `${bwMb}mb${jitPart}`;
+  stattext.textContent = `${bwMb}mb${jitPart} · q${queue}`;
 
   // Full stats in the stream modal table
   const statFpsEl = document.getElementById('stat-fps');
@@ -747,6 +747,11 @@ function handleNal(nal) {
   if (t === 7) { spsRaw = raw; return; }
   if (t === 8) { ppsRaw = raw; if (spsRaw) openDecoder(spsRaw, ppsRaw); return; }
   if (t === 9 || t === 6 || t === 12) return;
+  if (!decoder || decoder.state !== 'configured') return;
+  // Keyframes arrive every 2s. Anything still queued is older than this
+  // frame, so discard it and decode the keyframe on a fresh decoder.
+  if (t === 5 && (decoder.decodeQueueSize ?? 0) > 0 && spsRaw && ppsRaw)
+    openDecoder(spsRaw, ppsRaw);
   if (!decoder || decoder.state !== 'configured') return;
   try {
     decoder.decode(new EncodedVideoChunk({

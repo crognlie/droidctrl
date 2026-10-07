@@ -175,13 +175,28 @@ def _screenrecord_args():
     ]))
 
 
+# settings brightness 0 only reaches the panel's minimum "on" level (4/4095,
+# about 2 nits on this Pixel), so the screen still looks lit. Writing 0 to the
+# backlight node powers the panel off while the display state stays ON, which
+# is what screenrecord needs — KEYCODE_SLEEP drops the layer stack and
+# screenrecord exits with UNASSIGNED_LAYER_STACK. The loop re-zeros the
+# backlight if DisplayPowerController bumps it back up.
+_BACKLIGHT = "/sys/class/backlight/panel0-backlight/brightness"
 _GUARDIAN_APPLY = (
     "locksettings set-disabled true; "
     "svc power stayon usb; "
     "settings put system screen_brightness_mode 0; "
-    "settings put system screen_brightness 0"
+    "settings put system screen_brightness 0; "
+    # The shell user cannot stat this sysfs node (Permission denied), so don't
+    # gate the loop on [ -e ]. The redirect failure is harmless if the node is absent.
+    f"su -c 'while true; do echo 0 > {_BACKLIGHT} 2>/dev/null; sleep 2; done' >/dev/null 2>&1 & "
+    "echo $! > /data/local/tmp/backlight-off.pid"
 )
 _GUARDIAN_RESTORE = (
+    "if [ -f /data/local/tmp/backlight-off.pid ]; then "
+    "kill $(cat /data/local/tmp/backlight-off.pid) 2>/dev/null; "
+    "rm -f /data/local/tmp/backlight-off.pid; "
+    "fi; "
     "locksettings set-disabled false; "
     "svc power stayon false; "
     "settings put system screen_brightness_mode 1; "

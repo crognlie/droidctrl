@@ -4,10 +4,12 @@ set -e
 ADB_PID=""
 GNIREHTET_PID=""
 GNIREHTET_MONITOR_PID=""
+ADB_SERVER_MONITOR_PID=""
 
 cleanup() {
     trap - TERM INT EXIT
     echo "[*] Shutdown"
+    [ -n "$ADB_SERVER_MONITOR_PID" ] && kill -TERM "$ADB_SERVER_MONITOR_PID" 2>/dev/null || true
     [ -n "$GNIREHTET_MONITOR_PID" ] && kill -TERM "$GNIREHTET_MONITOR_PID" 2>/dev/null || true
     [ -n "$GNIREHTET_PID" ] && kill -TERM "$GNIREHTET_PID" 2>/dev/null || true
     adb kill-server 2>/dev/null || true
@@ -36,10 +38,43 @@ gnirehtet_monitor() {
     done
 }
 
+# Watches for the ADB server silently losing its all-interfaces bind. This
+# happens if anything outside this script (e.g. a bare `docker exec droidctrl
+# adb ...` run for ad-hoc debugging) runs `adb kill-server` — the next plain
+# `adb` client call (including this container's own background loops, e.g.
+# the screenrecord/phone-settings-guardian watchers) auto-spawns a
+# *replacement* server with default flags, which binds to 127.0.0.1 only.
+# That silently cuts off sibling containers (e.g. droidctrl-automator)
+# connecting via tcp:droidctrl:5037, with no trace in this container's logs
+# pointing at the cause.
+#
+# Note: parsing /proc/net/tcp for the listening socket is NOT a reliable
+# signal here (adb's smartsocket accept loop doesn't show up there the way
+# a normal listen() would, at least not consistently) — confirmed by testing
+# that a correctly-bound server can pass real cross-container connections
+# while showing no matching LISTEN entry. Instead, check the actual process
+# command line, since we control exactly how this script launches it: the
+# healthy form is `adb -a -P 5037 nodaemon server`; the broken auto-respawned
+# form is `adb -L tcp:5037 fork-server server`.
+adb_server_monitor() {
+    while true; do
+        sleep 30
+        if ! pgrep -f 'adb -a -P 5037 nodaemon server' >/dev/null 2>&1; then
+            echo "[!] adb server: not running in all-interfaces mode — restarting"
+            adb kill-server 2>/dev/null || true
+            sleep 1
+            adb -a -P 5037 nodaemon server &
+            ADB_PID=$!
+        fi
+    done
+}
+
 echo "[*] Starting ADB server (listening on all interfaces)"
 adb -a -P 5037 nodaemon server &
 ADB_PID=$!
 sleep 1
+adb_server_monitor &
+ADB_SERVER_MONITOR_PID=$!
 
 if [ -n "${ADB_TCP_DEVICE:-}" ]; then
     # Non-Linux hosts (macOS, Windows): connect to phone over TCP/WiFi instead of USB.
