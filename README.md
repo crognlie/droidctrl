@@ -151,12 +151,19 @@ reference implementation (OCR-based autoclicker for The Tower).
 
 ### Single automator (profile shortcut)
 
-Clone into `./automator/` and start with the profile:
+Clone into `./automator/`, use `compose.automator.example.yml` as your
+`compose.yml`, and start with the profile:
 
 ```bash
 git clone https://github.com/crognlie/droidctrl-automator automator
+cp compose.automator.example.yml compose.yml
 docker compose --profile automator up -d
 ```
+
+The example pulls the automator's own service definition in with
+`extends`, so its mounts and dependencies stay in the automator repo.
+Only use it when `./automator/` exists. For a droidctrl-only install,
+use `compose.example.yml`, which never reads anything under `./automator/`.
 
 ### Multiple automators
 
