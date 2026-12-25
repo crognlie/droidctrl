@@ -6,11 +6,13 @@ process causes adbd to SIGHUP the phone-side process group, cleanly
 terminating screenrecord with no zombie processes.
 """
 import asyncio
+import hmac
 import json
 import os
 import re
 import shlex
 import shutil
+import subprocess
 import time
 from collections import deque
 from aiohttp import web
@@ -59,10 +61,18 @@ clients: set[web.WebSocketResponse] = set()
 passive_clients: set[web.WebSocketResponse] = set()  # subset of clients; excluded from restart decisions
 stream_proc: asyncio.subprocess.Process | None = None
 stream_gen = 0
-_last_nonpassive_left: float = 0.0  # monotonic time when most recent non-passive client disconnected
-# SPS+PPS bytes from the most recent keyframe; injected into new passive
-# clients so they can start decoding without waiting for the next IDR nudge.
+# monotonic time when the most recent non-passive viewer disconnected.
+# None until the first one leaves. A reconnect inside VIEWER_REJOIN_SECS
+# reuses the running encoder instead of restarting screenrecord.
+_last_nonpassive_left: float | None = None
+VIEWER_REJOIN_SECS = 60.0
+# SPS+PPS bytes from the most recent keyframe. Injected into every joiner
+# that is not restarting the stream, so a second viewer can configure
+# VideoDecoder without waiting for the next screenrecord start.
 _cached_headers: bytes = b""
+# Optional shared token. Off when unset, so the automator and the current
+# tailnet keep working. Header or cookie only — never a query string.
+DROIDCTRL_TOKEN = os.environ.get("DROIDCTRL_TOKEN", "").strip()
 # Each entry: (monotonic_ts, chunk_bytes, chunk_contains_idr)
 _clip_buffer: deque = deque()
 
@@ -166,9 +176,13 @@ def _screenrecord_args():
         size = f"--size={w}x{h}"
     else:
         size = ""
+    # --time-limit=0: Android's default is 180s. Without this, screenrecord
+    # exits cleanly every 3 minutes and the broadcaster restarts it — a
+    # brief freeze/black flash that looks like bad quality.
     return " ".join(filter(None, [
         "screenrecord",
         "--output-format=h264",
+        "--time-limit=0",
         f"--bit-rate={bitrate}",
         size,
         "-",
@@ -276,13 +290,50 @@ def _count_access_units(raw: bytes) -> int:
     saved clip play back at the wrong speed. Counting real frames against our
     own wall-clock buffer timestamps lets us tell ffmpeg the true framerate."""
     count = 0
-    i = 0
-    n = len(raw)
-    while i < n - 4:
-        if raw[i:i+4] == b'\x00\x00\x00\x01' and (raw[i+4] & 0x1f) in (1, 5):
+    start = 0
+    while True:
+        i = raw.find(b'\x00\x00\x00\x01', start)
+        if i < 0 or i + 4 >= len(raw):
+            break
+        if (raw[i + 4] & 0x1f) in (1, 5):
             count += 1
-        i += 1
+        start = i + 4
     return count
+
+
+def _render_clip_mp4(buf, idr_i: int, end_i: int, headers: bytes,
+                     crf: str) -> tuple[bytes, bytes, float, int]:
+    """CPU-heavy clip build — must not run on the asyncio event loop.
+
+    Joining tens of MB of H.264, scanning for access units, and libx264
+    re-encode used to run inline in ``clip_handler``, which starved the
+    broadcaster's WebSocket fan-out and made the live stream freeze for the
+    duration of a round-end clip pull.
+    """
+    try:
+        os.nice(10)
+    except OSError:
+        pass
+    raw = headers + b"".join(c for _, c, _ in buf[idr_i:end_i])
+    real_duration = buf[end_i - 1][0] - buf[idr_i][0]
+    frame_count = _count_access_units(raw)
+    fps = frame_count / real_duration if real_duration > 0 and frame_count > 0 else 30.0
+    proc = subprocess.run(
+        [
+            "ffmpeg", "-loglevel", "error",
+            "-r", f"{fps:.3f}", "-f", "h264", "-i", "pipe:0",
+            # Re-encode: live buffer is BIT_RATE (often 8M); clips don't need that.
+            # Cap threads so libx264 doesn't peg every core away from adb reads.
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", crf,
+            "-threads", "2",
+            "-pix_fmt", "yuv420p", "-movflags", "frag_keyframe+empty_moov",
+            "-f", "mp4", "pipe:1",
+        ],
+        input=raw,
+        capture_output=True,
+        timeout=60,
+    )
+    return proc.stdout, proc.stderr, real_duration, proc.returncode
 
 
 def _find_freeze_cutoff(buf, start_i: int, tail_pad: float = 1.0) -> int:
@@ -420,8 +471,12 @@ async def broadcaster():
 
 
 async def clip_handler(request):
-    """Serve the last `seconds` of buffered H.264 as an mp4, remuxed
-    (not re-encoded — no decode cost) starting at the nearest keyframe."""
+    """Serve the last `seconds` of buffered H.264 as an mp4 starting at the
+    nearest keyframe.
+
+    Heavy work (buffer join, NAL scan, libx264) runs in a worker thread so the
+    live WebSocket broadcaster keeps draining screenrecord without pausing.
+    """
     if not CLIP_BUFFER:
         return web.Response(status=404, text="clip buffer disabled (CLIP_BUFFER=false)")
     try:
@@ -450,40 +505,18 @@ async def clip_handler(request):
     # rather than always serving all the way up to "now" — the request may
     # land well after the screen went static.
     end_i = _find_freeze_cutoff(buf, idr_i)
-
-    # The buffered chunks are split on arbitrary byte boundaries (not NAL
-    # boundaries), so the SPS/PPS that precede this IDR may live in an
-    # earlier, now-evicted chunk. Always prepend the cached headers — a
-    # duplicate SPS/PPS immediately before the real one is harmless.
-    raw = _cached_headers + b"".join(c for _, c, _ in buf[idr_i:end_i])
-
-    # The elementary stream has no PTS, so ffmpeg would otherwise guess a
-    # framerate (seen guessing ~272fps on a real clip that was actually ~10s
-    # of wall-clock content, i.e. it would have played back ~27x too fast).
-    # Derive the true framerate from our own monotonic timestamps instead.
-    real_duration = buf[end_i - 1][0] - buf[idr_i][0]
-    frame_count = _count_access_units(raw)
-    fps = frame_count / real_duration if real_duration > 0 and frame_count > 0 else 30.0
+    headers = _cached_headers
 
     try:
-        proc = await asyncio.create_subprocess_exec(
-            "ffmpeg", "-loglevel", "error",
-            "-r", f"{fps:.3f}", "-f", "h264", "-i", "pipe:0",
-            # Re-encode rather than stream-copy: the buffered source is at
-            # the live bitrate (BIT_RATE, default 8M) which is far more than
-            # a saved highlight clip needs.
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", CLIP_ENCODE_CRF,
-            "-pix_fmt", "yuv420p", "-movflags", "frag_keyframe+empty_moov",
-            "-f", "mp4", "pipe:1",
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        mp4_bytes, err, real_duration, rc = await asyncio.to_thread(
+            _render_clip_mp4, buf, idr_i, end_i, headers, CLIP_ENCODE_CRF,
         )
-        mp4_bytes, err = await asyncio.wait_for(proc.communicate(raw), timeout=30)
+    except subprocess.TimeoutExpired:
+        return web.Response(status=500, text="remux timed out")
     except Exception as e:
         return web.Response(status=500, text=f"remux failed: {e}")
-    if proc.returncode != 0 or not mp4_bytes:
-        print(f"[!] clip remux failed rc={proc.returncode}: "
+    if rc != 0 or not mp4_bytes:
+        print(f"[!] clip remux failed rc={rc}: "
               f"{err.decode(errors='replace')[:300]}", flush=True)
         return web.Response(status=500, text="remux failed")
 
@@ -510,23 +543,38 @@ async def ws_handler(request):
     non_passive = clients - passive_clients
     was_empty = not non_passive
     now = asyncio.get_event_loop().time()
-    recent_refresh = (now - _last_nonpassive_left < 10.0)
+    recent_return = (
+        _last_nonpassive_left is not None
+        and (now - _last_nonpassive_left) < VIEWER_REJOIN_SECS
+    )
     clients.add(ws)
     if passive:
         passive_clients.add(ws)
+    # A mid-stream joiner needs SPS/PPS before it can decode. Inject the
+    # cached headers when the stream is staying up. If the cache is empty,
+    # restart screenrecord instead of leaving the viewer on a black frame.
+    # A restart must not be handed the previous stream's headers.
+    #
+    # A solo browser counts as was_empty (the automator is passive), so a
+    # tab switch used to bump stream_gen and restart screenrecord every
+    # time. Within VIEWER_REJOIN_SECS, rejoin the live encoder instead.
+    restarting = False
     if not passive:
-        if was_empty or stream_proc is None or recent_refresh:
+        stream_down = stream_proc is None or not _cached_headers
+        if stream_down or (was_empty and not recent_return):
             stream_gen += 1
-        else:
-            asyncio.create_task(_adb_input("input keyevent 224"))
-    print(f"[*] client connected passive={passive} ({len(clients)} total, gen={stream_gen})", flush=True)
-    # Inject cached SPS+PPS for passive clients joining mid-stream so they
-    # can decode without waiting for the next KEYCODE_WAKEUP nudge.
-    if passive and _cached_headers:
+            restarting = True
+    injected = False
+    if not restarting and _cached_headers:
         try:
             await ws.send_bytes(_cached_headers)
+            injected = True
         except Exception:
             pass
+    if not passive and not restarting:
+        _queue_input("input keyevent 224")
+    print(f"[*] client connected passive={passive} restarting={restarting} "
+          f"headers={injected} ({len(clients)} total, gen={stream_gen})", flush=True)
     # During the startup reload window, tell this client to reload so it picks
     # up any code changes deployed with the container.
     if asyncio.get_event_loop().time() < _reload_until:
@@ -535,8 +583,9 @@ async def ws_handler(request):
         except Exception:
             pass
     try:
-        async for _ in ws:
-            pass
+        async for msg in ws:
+            if msg.type == web.WSMsgType.TEXT:
+                await _handle_ws_input(msg.data)
     finally:
         clients.discard(ws)
         passive_clients.discard(ws)
@@ -550,8 +599,75 @@ async def ws_handler(request):
 # Input handlers
 # ---------------------------------------------------------------------------
 
-PHONE_W = int(SCREEN_W) if SCREEN_W != "0" else 1080
-PHONE_H = int(SCREEN_H) if SCREEN_H != "0" else 2400
+def _native_size() -> tuple[int, int]:
+    """Phone display pixels. Prefer the size detected at startup."""
+    w = NATIVE_W or (int(SCREEN_W) if SCREEN_W != "0" else 1080)
+    h = NATIVE_H or (int(SCREEN_H) if SCREEN_H != "0" else 2400)
+    return w, h
+
+
+def _stream_size() -> tuple[int, int]:
+    """Pixels of the H.264 frame the browser is looking at."""
+    if SCREEN_W != "0" and SCREEN_H != "0":
+        return int(SCREEN_W), int(SCREEN_H)
+    if RES_DIVISOR > 1 and NATIVE_W and NATIVE_H:
+        return (NATIVE_W // RES_DIVISOR) & ~1, (NATIVE_H // RES_DIVISOR) & ~1
+    return _native_size()
+
+
+def _clamp_native(x: int, y: int) -> tuple[int, int]:
+    nw, nh = _native_size()
+    return max(0, min(int(x), nw)), max(0, min(int(y), nh))
+
+
+def _scale_stream_point(x: int, y: int) -> tuple[int, int]:
+    """Map a canvas/stream pixel to native display pixels."""
+    sw, sh = _stream_size()
+    nw, nh = _native_size()
+    if sw <= 0 or sh <= 0:
+        return _clamp_native(x, y)
+    return _clamp_native(round(x * nw / sw), round(y * nh / sh))
+
+
+def _point_from_query(q, x_key: str, y_key: str, dx: int, dy: int) -> tuple[int, int]:
+    """HTTP coords are native unless space=stream (browser fallbacks)."""
+    x = int(q.get(x_key, dx))
+    y = int(q.get(y_key, dy))
+    if q.get("space") == "stream":
+        return _scale_stream_point(x, y)
+    return _clamp_native(x, y)
+
+
+# One worker runs every `adb shell input ...`. Each invocation is its own
+# process, so overlapping gestures would otherwise race. Trailing MOVE
+# events collapse to the latest position while one command is in flight.
+_input_cmds: deque[str] = deque()
+_input_ready: asyncio.Event | None = None
+
+
+def _queue_input(cmd: str) -> None:
+    if (cmd.startswith("input motionevent MOVE ")
+            and _input_cmds
+            and _input_cmds[-1].startswith("input motionevent MOVE ")):
+        _input_cmds[-1] = cmd
+    else:
+        _input_cmds.append(cmd)
+    if _input_ready is not None:
+        _input_ready.set()
+
+
+async def _input_worker():
+    global _input_ready
+    _input_ready = asyncio.Event()
+    while True:
+        if not _input_cmds:
+            _input_ready.clear()
+            if not _input_cmds:
+                await _input_ready.wait()
+            continue
+        cmd = _input_cmds.popleft()
+        print(f"[input] {cmd}", flush=True)
+        await _adb_input(cmd)
 
 
 async def _adb_input(cmd: str):
@@ -566,6 +682,68 @@ async def _adb_input(cmd: str):
     except asyncio.TimeoutError:
         proc.kill()
         await proc.wait()
+
+
+def _swipe_command(x: int, y: int, amount: int, direction: str, dur: int) -> str:
+    _, nh = _native_size()
+    amount = max(100, min(int(amount), 1600))
+    if direction == "up":
+        x1, y1, x2, y2 = x, y, x, max(0, y - amount)
+    else:
+        x1, y1, x2, y2 = x, y, x, min(nh, y + amount)
+    return f"input swipe {x1} {y1} {x2} {y2} {dur}"
+
+
+_MOTION = {"down": "DOWN", "move": "MOVE", "up": "UP", "cancel": "CANCEL"}
+
+
+async def _handle_ws_input(raw: str) -> None:
+    """Browser pointer and wheel events. Coordinates are stream pixels."""
+    try:
+        m = json.loads(raw)
+    except json.JSONDecodeError:
+        return
+    if not isinstance(m, dict):
+        return
+    kind = m.get("input")
+    space = m.get("space")
+    if kind == "wheel":
+        try:
+            x, y = int(m.get("x", 0)), int(m.get("y", 0))
+            amount = int(m.get("amount", 400))
+        except (TypeError, ValueError):
+            return
+        if space == "stream":
+            x, y = _scale_stream_point(x, y)
+        else:
+            x, y = _clamp_native(x, y)
+        # `amount` is a swipe length in native pixels, not a stream coordinate.
+        _queue_input(_swipe_command(x, y, amount, str(m.get("dir", "up")), 80))
+        return
+    action = _MOTION.get(kind)
+    if action is None:
+        return
+    try:
+        x, y = int(m.get("x", 0)), int(m.get("y", 0))
+    except (TypeError, ValueError):
+        return
+    if space == "stream":
+        x, y = _scale_stream_point(x, y)
+    else:
+        x, y = _clamp_native(x, y)
+    _queue_input(f"input motionevent {action} {x} {y}")
+
+
+@web.middleware
+async def _token_middleware(request, handler):
+    """Cookie or X-Droidctrl-Token header. No-op when DROIDCTRL_TOKEN is unset.
+    Query strings are ignored so a token cannot leak into URLs or logs."""
+    if not DROIDCTRL_TOKEN:
+        return await handler(request)
+    got = request.headers.get("X-Droidctrl-Token", "") or request.cookies.get("droidctrl_token", "")
+    if len(got) != len(DROIDCTRL_TOKEN) or not hmac.compare_digest(got, DROIDCTRL_TOKEN):
+        return web.Response(status=401, text="unauthorized")
+    return await handler(request)
 
 
 async def bitrate_handler(request):
@@ -609,24 +787,24 @@ async def resolution_handler(request):
 
 
 async def tap_handler(request):
-    q = request.rel_url.query
-    x = max(0, min(int(q.get("x", 0)), PHONE_W))
-    y = max(0, min(int(q.get("y", 0)), PHONE_H))
-    asyncio.create_task(_adb_input(f"input tap {x} {y}"))
+    x, y = _point_from_query(request.rel_url.query, "x", "y", 0, 0)
+    _queue_input(f"input tap {x} {y}")
     return web.Response(status=204)
 
 
 async def swipe_handler(request):
-    q   = request.rel_url.query
-    cx  = max(0, min(int(q.get("x",  PHONE_W // 2)), PHONE_W))
-    cy  = max(0, min(int(q.get("y",  PHONE_H // 2)), PHONE_H))
-    amt = max(100, min(int(q.get("amount", 400)), 1600))
-    dur = int(q.get("duration", "80"))
-    if q.get("dir", "up") == "up":
-        x1, y1, x2, y2 = cx, cy, cx, max(0, cy - amt)
-    else:
-        x1, y1, x2, y2 = cx, cy, cx, min(PHONE_H, cy + amt)
-    asyncio.create_task(_adb_input(f"input swipe {x1} {y1} {x2} {y2} {dur}"))
+    q = request.rel_url.query
+    nw, nh = _native_size()
+    cx, cy = _point_from_query(q, "x", "y", nw // 2, nh // 2)
+    try:
+        amt = int(q.get("amount", 400))
+    except ValueError:
+        amt = 400
+    try:
+        dur = int(q.get("duration", "80"))
+    except ValueError:
+        dur = 80
+    _queue_input(_swipe_command(cx, cy, amt, q.get("dir", "up"), dur))
     return web.Response(status=204)
 
 
@@ -767,7 +945,7 @@ async def item_list(request):
 async def keyevent_handler(request):
     code = request.rel_url.query.get('code', '').strip()
     if code.isdigit():
-        asyncio.create_task(_adb_input(f"input keyevent {code}"))
+        _queue_input(f"input keyevent {code}")
     return web.Response(status=204)
 
 
@@ -775,18 +953,22 @@ async def key_handler(request):
     text = request.rel_url.query.get('text', '')
     if text:
         # shlex.quote wraps in single quotes so Android shell treats it as a literal
-        asyncio.create_task(_adb_input(f"input text {shlex.quote(text)}"))
+        _queue_input(f"input text {shlex.quote(text)}")
     return web.Response(status=204)
 
 
 async def drag_handler(request):
-    q   = request.rel_url.query
-    x1  = max(0, min(int(q.get("x1", PHONE_W // 2)), PHONE_W))
-    y1  = max(0, min(int(q.get("y1", PHONE_H // 2)), PHONE_H))
-    x2  = max(0, min(int(q.get("x2", x1)),           PHONE_W))
-    y2  = max(0, min(int(q.get("y2", y1)),            PHONE_H))
-    dur = int(q.get("duration", "100"))
-    asyncio.create_task(_adb_input(f"input swipe {x1} {y1} {x2} {y2} {dur}"))
+    """Straight-line fallback. Live drags use WebSocket motionevent instead.
+    Duration is the caller's; real drags are not clamped."""
+    q = request.rel_url.query
+    nw, nh = _native_size()
+    x1, y1 = _point_from_query(q, "x1", "y1", nw // 2, nh // 2)
+    x2, y2 = _point_from_query(q, "x2", "y2", x1, y1)
+    try:
+        dur = max(1, int(q.get("duration", "100")))
+    except ValueError:
+        dur = 100
+    _queue_input(f"input swipe {x1} {y1} {x2} {y2} {dur}")
     return web.Response(status=204)
 
 
@@ -820,14 +1002,15 @@ async def on_startup(app):
                                        "state": True, "order": 5}
         _save_settings()
     _bg_tasks = set()
-    for coro in (brightness_guardian(), _phone_state_log(), broadcaster(), item_decay_guardian()):
+    for coro in (brightness_guardian(), _phone_state_log(), broadcaster(),
+                 item_decay_guardian(), _input_worker()):
         t = asyncio.create_task(coro)
         _bg_tasks.add(t)
         t.add_done_callback(_bg_tasks.discard)
 
 
 async def main():
-    app = web.Application()
+    app = web.Application(middlewares=[_token_middleware])
     app.on_startup.append(on_startup)
     app.router.add_get("/", index)
     app.router.add_get("/ws", ws_handler)
