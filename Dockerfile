@@ -9,6 +9,7 @@ RUN apt-get update && apt-get install -y \
     python3-aiohttp \
     usbutils \
     unzip \
+    ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 # Gnirehtet only has a pre-built x86_64 binary; skip on other architectures.

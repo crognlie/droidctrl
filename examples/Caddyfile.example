@@ -6,6 +6,18 @@
 #
 # URL prefix /droidctrl/ is used throughout. Change it consistently here and
 # in any bookmarks; the container itself is prefix-agnostic.
+#
+# Public exposure: put Cloudflare Access (Zero Trust) on the tunnel hostname,
+# not a password in this file. One Access application should cover the whole
+# site, including the WebSocket upgrade and the /droidctrl/swipe block below
+# (same origin as the player). The compose file binds the published player
+# port to 127.0.0.1 only. Do not publish 6081 or 5037. The automator stays on
+# ws://droidctrl:6080 inside the Docker bridge and does not go through Access.
+#
+# Optional second layer: set DROIDCTRL_TOKEN on the stream container. Clients
+# send it as the X-Droidctrl-Token header or the droidctrl_token cookie.
+# Leave it unset and the check stays off, so the current tailnet and the
+# automator keep working. Never put the token in a query string.
 
 yourhost.example.com {
     tls /path/to/cert.pem /path/to/key.pem

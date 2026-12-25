@@ -73,7 +73,7 @@
       overflow: hidden;
     }
     #canvas-area  { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: center; overflow: hidden; }
-    canvas        { cursor: crosshair; }
+    canvas        { cursor: crosshair; touch-action: none; }
     #right-margin { flex-shrink: 0; width: 64px; display: flex; justify-content: center; align-items: center; }
     #sidebar {
       display: flex; flex-direction: column; align-items: center;
@@ -371,8 +371,6 @@ ressel.addEventListener('change', () => {
 const toggleModal    = document.getElementById('toggle-modal');
 const modalList      = document.getElementById('toggle-modal-list');
 
-// Gear button → open modal
-document.getElementById('gear-btn').addEventListener('click', openToggleModal);
 document.getElementById('toggle-modal-bg').addEventListener('click', closeToggleModal);
 document.getElementById('modal-close').addEventListener('click', closeToggleModal);
 document.addEventListener('keydown', e => {
@@ -381,7 +379,6 @@ document.addEventListener('keydown', e => {
 
 // Stream settings modal
 const streamModal = document.getElementById('stream-modal');
-document.getElementById('stream-btn').addEventListener('click', () => streamModal.classList.add('open'));
 document.getElementById('stream-modal-close').addEventListener('click', closeStreamModal);
 document.getElementById('stream-modal-bg').addEventListener('click', closeStreamModal);
 function closeStreamModal() { streamModal.classList.remove('open'); }
@@ -523,6 +520,20 @@ setInterval(async () => {
 sidebar.addEventListener('click', e => {
   const btn = e.target.closest('.nav-btn');
   if (!btn) return;
+  if (btn.id === 'gear-btn') {
+    const wasOpen = toggleModal.classList.contains('open');
+    closeToggleModal();
+    closeStreamModal();
+    if (!wasOpen) openToggleModal();
+    return;
+  }
+  if (btn.id === 'stream-btn') {
+    const wasOpen = streamModal.classList.contains('open');
+    closeToggleModal();
+    closeStreamModal();
+    if (!wasOpen) streamModal.classList.add('open');
+    return;
+  }
   closeToggleModal();
   closeStreamModal();
   if (btn.dataset.kc) {
@@ -671,10 +682,10 @@ function tickStats() {
   const jitter = calcJitter();
   const queue  = decoder.decodeQueueSize ?? 0;
 
-  // Compact status bar: "x.xmb NNms jit"
+  // Compact status bar: "x.xmb NNms jit · qN"
   const bwMb   = (avgBw * 8 / 1e6).toFixed(1);
   const jitPart = jitter !== null ? ` · ${jitter.toFixed(0)}ms jit` : '';
-  stattext.textContent = `${bwMb}mb${jitPart}`;
+  stattext.textContent = `${bwMb}mb${jitPart} · q${queue}`;
 
   // Full stats in the stream modal table
   const statFpsEl = document.getElementById('stat-fps');
@@ -733,9 +744,14 @@ function handleNal(nal) {
   const raw = stripStartCode(nal);
   if (!raw.length) return;
   const t = nalType(raw);
-  if (t === 7) { spsRaw = raw; return; }
+  if (t === 7) { spsRaw = raw; noteSps(); return; }
   if (t === 8) { ppsRaw = raw; if (spsRaw) openDecoder(spsRaw, ppsRaw); return; }
   if (t === 9 || t === 6 || t === 12) return;
+  if (!decoder || decoder.state !== 'configured') return;
+  // Keyframes arrive every 2s. Anything still queued is older than this
+  // frame, so discard it and decode the keyframe on a fresh decoder.
+  if (t === 5 && (decoder.decodeQueueSize ?? 0) > 0 && spsRaw && ppsRaw)
+    openDecoder(spsRaw, ppsRaw);
   if (!decoder || decoder.state !== 'configured') return;
   try {
     decoder.decode(new EncodedVideoChunk({
@@ -753,21 +769,58 @@ function handleNal(nal) {
 let _watchdog = null;
 function resetWatchdog() {
   clearTimeout(_watchdog);
+  // Background tabs throttle timers, and a 15s timeout used to close a
+  // still-good socket while you were on another tab. While hidden, wait
+  // out the grace window before treating silence as a dead stream.
+  const hiddenFor = _hiddenAt !== null ? performance.now() - _hiddenAt : 0;
+  const limit = document.hidden ? Math.max(15000, HIDDEN_GRACE_MS - hiddenFor) : 15000;
   _watchdog = setTimeout(() => {
-    console.warn('[watchdog] no data for 15s, reconnecting');
+    if (document.hidden && _hiddenAt !== null && performance.now() - _hiddenAt < HIDDEN_GRACE_MS) {
+      resetWatchdog();
+      return;
+    }
+    console.warn('[watchdog] no data, reconnecting');
     if (_activeWs) _activeWs.close();
-  }, 15000);
+  }, limit);
 }
 let _activeWs = null;
 let _reconnectDelay = 1000;
+let _connectGen = 0;
+let _reconnectTimer = null;
+// A joiner that receives video bytes but no SPS cannot configure the
+// decoder. Close once so the reconnect restarts the stream; a second miss
+// stays put instead of looping.
+let _sawSps = false;
+let _noSpsTimer = null;
+let _spsRetryArmed = true;
 
-// Reconnect when the tab becomes visible after being backgrounded.
-// Mobile browsers freeze pages while hidden; the WebSocket appears OPEN but
-// is stale. Two fixes needed:
-//   1. Use null (not 0) as sentinel so a slow initial load never triggers.
-//   2. If the WS is already CLOSED, call connect() directly — close() on a
-//      CLOSED socket is a no-op and won't fire onclose.
+function noteSps() {
+  _sawSps = true;
+  _spsRetryArmed = true;
+  clearTimeout(_noSpsTimer);
+  _noSpsTimer = null;
+}
+
+function armNoSpsWatch(ws) {
+  if (_noSpsTimer || _sawSps) return;
+  _noSpsTimer = setTimeout(() => {
+    _noSpsTimer = null;
+    if (_sawSps || _activeWs !== ws || !_spsRetryArmed) return;
+    _spsRetryArmed = false;
+    console.warn('[ws] binary for 2s with no SPS — reconnecting once');
+    ws.close();
+  }, 2000);
+}
+
+// Tab switches used to force a reconnect after 3s. That dropped the socket
+// and the server restarted screenrecord, so coming back meant waiting out
+// a new encoder. Keep a healthy socket across hides. Only reconnect when
+// the socket is actually dead, or it has been hidden long enough that a
+// frozen mobile page would be stale.
+const HIDDEN_GRACE_MS = 60000;
 let _hiddenAt = null;
+let _lastDataAt = 0;
+let _visToken = 0;
 
 function _forceReconnect() {
   if (!_activeWs || _activeWs.readyState === WebSocket.CLOSED) {
@@ -777,13 +830,45 @@ function _forceReconnect() {
   }
 }
 
+function _streamLooksLive(ws) {
+  return ws && ws.readyState === WebSocket.OPEN
+    && (performance.now() - _lastDataAt) < 3000;
+}
+
+function _keepStream(ws) {
+  resetWatchdog();
+  // Frames decoded while the tab was in the background pile up and then
+  // play in a burst. Drop them and pick up at the next keyframe (~2s).
+  if (ws === _activeWs && decoder && (decoder.decodeQueueSize ?? 0) > 0 && spsRaw && ppsRaw)
+    openDecoder(spsRaw, ppsRaw);
+}
+
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     _hiddenAt = performance.now();
-  } else if (_hiddenAt !== null && performance.now() - _hiddenAt > 3000) {
-    _hiddenAt = null;
-    _forceReconnect();
+    resetWatchdog();
+    return;
   }
+  const hiddenFor = _hiddenAt === null ? 0 : performance.now() - _hiddenAt;
+  _hiddenAt = null;
+  const token = ++_visToken;
+  const ws = _activeWs;
+  if (_streamLooksLive(ws)) {
+    _keepStream(ws);
+    return;
+  }
+  // A frozen tab can deliver a burst of buffered frames just after it
+  // becomes visible. Within the grace window, give that a moment before
+  // paying for a reconnect.
+  if (ws && ws.readyState === WebSocket.OPEN && hiddenFor <= HIDDEN_GRACE_MS) {
+    setTimeout(() => {
+      if (token !== _visToken || document.hidden) return;
+      if (_streamLooksLive(ws)) { _keepStream(ws); return; }
+      _forceReconnect();
+    }, 800);
+    return;
+  }
+  _forceReconnect();
 });
 // pageshow with persisted=true = bfcache restore; WebSocket is always stale.
 window.addEventListener('pageshow', e => {
@@ -791,6 +876,13 @@ window.addEventListener('pageshow', e => {
 });
 
 function connect() {
+  const gen = ++_connectGen;
+  clearTimeout(_reconnectTimer);
+  if (_activeWs) {
+    const old = _activeWs;
+    old.onopen = old.onmessage = old.onerror = old.onclose = null;
+    try { old.close(); } catch {}
+  }
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const ws = new WebSocket(`${proto}//${location.host}/droidctrl/ws`);
   ws.binaryType = 'arraybuffer';
@@ -799,7 +891,11 @@ function connect() {
   const push = makeNalSplitter(handleNal);
 
   ws.onopen  = () => {
+    if (gen !== _connectGen) return;
     _reconnectDelay = 1000;
+    _sawSps = false;
+    clearTimeout(_noSpsTimer);
+    _noSpsTimer = null;
     stattext.textContent = 'connected — waiting for stream…';
     streaminfo.textContent = '';
     spsRaw = null; ppsRaw = null;
@@ -809,7 +905,11 @@ function connect() {
     resetWatchdog();
   };
   ws.onmessage = e => {
-    if (typeof e.data !== 'string') resetWatchdog(); // any data = connection alive
+    if (gen !== _connectGen) return;
+    if (typeof e.data !== 'string') {
+      _lastDataAt = performance.now();
+      resetWatchdog(); // any data = connection alive
+    }
     if (typeof e.data === 'string') {
       try {
         const m = JSON.parse(e.data);
@@ -838,9 +938,13 @@ function connect() {
       return;
     }
     statTickBw += e.data.byteLength;
+    if (!_sawSps) armNoSpsWatch(ws);
     push(new Uint8Array(e.data));
   };
   ws.onclose = () => {
+    if (gen !== _connectGen) return;
+    clearTimeout(_noSpsTimer);
+    _noSpsTimer = null;
     closeDecoder();
     const delay = _reconnectDelay;
     _reconnectDelay = Math.min(_reconnectDelay * 2, 30000);
@@ -851,7 +955,10 @@ function connect() {
       if (remaining > 0) stattext.textContent = `reconnecting in ${remaining}s…`;
       else clearInterval(countdown);
     }, 1000);
-    setTimeout(() => { clearInterval(countdown); connect(); }, delay);
+    _reconnectTimer = setTimeout(() => {
+      clearInterval(countdown);
+      if (gen === _connectGen) connect();
+    }, delay);
   };
   ws.onerror = e => console.error('[ws]', e);
 }
@@ -863,15 +970,27 @@ if (!('VideoDecoder' in window)) {
 }
 
 // ---------------------------------------------------------------------------
-// Input: tap (click) and scroll (wheel → swipe)
+// Input: live pointer over the WebSocket. A short click is down+up. A
+// long-press is just holding the pointer down. The scroll wheel is a swipe
+// on the same socket, with HTTP /swipe if the socket is down.
 // ---------------------------------------------------------------------------
 
 function phoneCoords(clientX, clientY) {
   const r = canvas.getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0 || !canvas.width || !canvas.height)
+    return {x: 0, y: 0};
   return {
     x: Math.round((clientX - r.left) * (canvas.width  / r.width)),
     y: Math.round((clientY - r.top)  * (canvas.height / r.height)),
   };
+}
+
+function wsSendInput(obj) {
+  if (_activeWs && _activeWs.readyState === WebSocket.OPEN) {
+    _activeWs.send(JSON.stringify(obj));
+    return true;
+  }
+  return false;
 }
 
 let cursorClearTimer = null;
@@ -879,84 +998,70 @@ function scheduleCursorClear() {
   clearTimeout(cursorClearTimer);
   cursorClearTimer = setTimeout(() => { cursorinfo.textContent = ''; }, 10000);
 }
-canvas.addEventListener('mousemove', e => {
-  clearTimeout(cursorClearTimer);
-  const {x, y} = phoneCoords(e.clientX, e.clientY);
-  cursorinfo.textContent = `(${x}, ${y})`;
-});
-canvas.addEventListener('mouseleave', () => {
-  scheduleCursorClear();
-  downAt = downPhone = null;
-});
-canvas.addEventListener('touchmove', e => {
-  if (e.touches.length !== 1) return;
-  clearTimeout(cursorClearTimer);
-  const {x, y} = phoneCoords(e.touches[0].clientX, e.touches[0].clientY);
-  cursorinfo.textContent = `(${x}, ${y})`;
-}, {passive: true});
 
-// Tap, drag, and long-press via mousedown → mouseup gesture collection.
-// Long-press: same-origin swipe with actual hold duration — Android's gesture
-// detector fires the long-press callback after ~500ms of stationary touch.
-let downAt = null, downPhone = null, downTime = null;
-canvas.addEventListener('mousedown', e => {
-  downAt    = {x: e.clientX, y: e.clientY};
-  downPhone = phoneCoords(e.clientX, e.clientY);
-  downTime  = performance.now();
-});
-canvas.addEventListener('mouseup', e => {
-  if (!downAt) return;
-  const dx = e.clientX - downAt.x, dy = e.clientY - downAt.y;
-  const start = downPhone;
-  downAt = downPhone = null;
-  const elapsed = Math.round(performance.now() - downTime);
-  const dist    = Math.hypot(dx, dy);
-  if (dist <= 8) {
-    if (elapsed < 500) {
-      // Quick tap
-      const {x, y} = phoneCoords(e.clientX, e.clientY);
-      fetch(`/droidctrl/tap?x=${x}&y=${y}`).catch(() => {});
+// ~50 Hz moves. The server coalesces any that pile up behind one adb process.
+const MOVE_INTERVAL_MS = 20;
+let gesture = null; // {id, downX, downY, x, y, sentX, sentY, lastMove, t0, viaHttp}
+
+function finishGesture(e, kind) {
+  if (!gesture || e.pointerId !== gesture.id) return;
+  const p = phoneCoords(e.clientX, e.clientY);
+  const g = gesture;
+  gesture = null;
+  scheduleCursorClear();
+  if (g.viaHttp) {
+    if (kind !== 'up') return;
+    const elapsed = Math.max(1, Math.round(performance.now() - g.t0));
+    const dist = Math.hypot(p.x - g.downX, p.y - g.downY);
+    if (dist <= 8) {
+      fetch(`/droidctrl/tap?x=${p.x}&y=${p.y}&space=stream`).catch(() => {});
     } else {
-      // Long press: zero-movement swipe with actual hold duration
-      fetch(`/droidctrl/drag?x1=${start.x}&y1=${start.y}&x2=${start.x}&y2=${start.y}&duration=${elapsed}`).catch(() => {});
+      fetch(`/droidctrl/drag?x1=${g.downX}&y1=${g.downY}&x2=${p.x}&y2=${p.y}&duration=${elapsed}&space=stream`).catch(() => {});
     }
-  } else {
-    // Drag
-    const end = phoneCoords(e.clientX, e.clientY);
-    const dur = Math.round(Math.max(30, Math.min(elapsed, 600)));
-    fetch(`/droidctrl/drag?x1=${start.x}&y1=${start.y}&x2=${end.x}&y2=${end.y}&duration=${dur}`).catch(() => {});
+    return;
   }
-});
+  if (p.x !== g.sentX || p.y !== g.sentY)
+    wsSendInput({input: 'move', x: p.x, y: p.y, space: 'stream'});
+  wsSendInput({input: kind, x: p.x, y: p.y, space: 'stream'});
+}
 
-// Touch tap (single finger, no drag) — for touchscreen browsers.
-let touchStart = null, touchDownTime = null;
-canvas.addEventListener('touchstart', e => {
-  if (e.touches.length !== 1) return;
-  e.preventDefault(); // prevents browser synthesizing mouse events → stops double-tap
-  touchStart = phoneCoords(e.touches[0].clientX, e.touches[0].clientY);
-  touchDownTime = performance.now();
-}, {passive: false});
-canvas.addEventListener('touchend', e => {
-  scheduleCursorClear();
-  if (!touchStart || e.changedTouches.length !== 1) { touchStart = null; return; }
+canvas.addEventListener('pointerdown', e => {
+  if (!e.isPrimary) return;
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
   e.preventDefault();
-  const t = e.changedTouches[0];
-  const end = phoneCoords(t.clientX, t.clientY);
-  const dx = end.x - touchStart.x, dy = end.y - touchStart.y;
-  const start = touchStart;
-  touchStart = null;
-  const elapsed = Math.round(performance.now() - touchDownTime);
-  if (Math.hypot(dx, dy) <= 30) {
-    if (elapsed < 500) {
-      fetch(`/droidctrl/tap?x=${end.x}&y=${end.y}`).catch(() => {});
-    } else {
-      fetch(`/droidctrl/drag?x1=${start.x}&y1=${start.y}&x2=${start.x}&y2=${start.y}&duration=${elapsed}`).catch(() => {});
-    }
-  } else {
-    const dur = Math.round(Math.max(30, Math.min(elapsed, 600)));
-    fetch(`/droidctrl/drag?x1=${start.x}&y1=${start.y}&x2=${end.x}&y2=${end.y}&duration=${dur}`).catch(() => {});
-  }
-}, {passive: false});
+  canvas.setPointerCapture(e.pointerId);
+  const p = phoneCoords(e.clientX, e.clientY);
+  const viaHttp = !wsSendInput({input: 'down', x: p.x, y: p.y, space: 'stream'});
+  gesture = {
+    id: e.pointerId, downX: p.x, downY: p.y, x: p.x, y: p.y,
+    sentX: p.x, sentY: p.y, lastMove: performance.now(),
+    t0: performance.now(), viaHttp,
+  };
+  clearTimeout(cursorClearTimer);
+  cursorinfo.textContent = `(${p.x}, ${p.y})`;
+});
+
+canvas.addEventListener('pointermove', e => {
+  const p = phoneCoords(e.clientX, e.clientY);
+  clearTimeout(cursorClearTimer);
+  cursorinfo.textContent = `(${p.x}, ${p.y})`;
+  if (!gesture || e.pointerId !== gesture.id) return;
+  gesture.x = p.x;
+  gesture.y = p.y;
+  if (gesture.viaHttp) return;
+  const now = performance.now();
+  if (now - gesture.lastMove < MOVE_INTERVAL_MS) return;
+  gesture.lastMove = now;
+  gesture.sentX = p.x;
+  gesture.sentY = p.y;
+  wsSendInput({input: 'move', x: p.x, y: p.y, space: 'stream'});
+});
+
+canvas.addEventListener('pointerup', e => finishGesture(e, 'up'));
+canvas.addEventListener('pointercancel', e => finishGesture(e, 'cancel'));
+canvas.addEventListener('pointerleave', () => {
+  if (!gesture) scheduleCursorClear();
+});
 
 // ---------------------------------------------------------------------------
 // Keyboard — printable chars + mapped special keys
@@ -985,22 +1090,22 @@ window.addEventListener('keydown', e => {
   fetch(`/droidctrl/key?text=${encodeURIComponent(e.key)}`).catch(() => {});
 });
 
-// Wheel → swipe. Debounce: collect events for 80ms then send one swipe.
+// Wheel → one swipe. Prefer the WebSocket; HTTP /swipe if the socket is down.
 let wsa = 0, wlx = 540, wly = 1200, wTimer = null;
 canvas.addEventListener('wheel', e => {
   e.preventDefault();
-  const r = canvas.getBoundingClientRect();
-  if (r.width > 0 && r.height > 0) {
-    wlx = Math.round((e.clientX - r.left) / r.width  * canvas.width);
-    wly = Math.round((e.clientY - r.top)  / r.height * canvas.height);
-  }
+  const p = phoneCoords(e.clientX, e.clientY);
+  wlx = p.x; wly = p.y;
   wsa += e.deltaY;
   clearTimeout(wTimer);
   wTimer = setTimeout(() => {
     if (wsa === 0) return;
     const dir    = wsa > 0 ? 'up' : 'down';
     const amount = Math.min(Math.abs(wsa) * 3, 1200);
-    fetch(`/droidctrl/swipe?dir=${dir}&amount=${amount}&x=${wlx}&y=${wly}`).catch(() => {});
+    const msg = {input: 'wheel', dir, amount, x: wlx, y: wly, space: 'stream'};
+    if (!wsSendInput(msg)) {
+      fetch(`/droidctrl/swipe?dir=${dir}&amount=${amount}&x=${wlx}&y=${wly}&space=stream`).catch(() => {});
+    }
     wsa = 0;
   }, 80);
 }, {passive: false});

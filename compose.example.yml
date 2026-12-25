@@ -15,7 +15,7 @@ services:
     stop_grace_period: 15s
     privileged: true
     ports:
-      - "${PORT:-6080}:6080"
+      - "127.0.0.1:${PORT:-6080}:6080"
     environment:
       - TZ=${TZ:-UTC}
       - USB_RESET_VID=${USB_RESET_VID:-18d1}
@@ -23,6 +23,7 @@ services:
       - BIT_RATE=${BIT_RATE:-8M}
       - SCREEN_W=${SCREEN_WIDTH:-0}
       - SCREEN_H=${SCREEN_HEIGHT:-0}
+      - DROIDCTRL_TOKEN=${DROIDCTRL_TOKEN:-}
     volumes:
       - /dev/bus/usb:/dev/bus/usb  # Linux only; use ADB_TCP_DEVICE on macOS/Windows
       - ./data:/data

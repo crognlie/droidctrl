@@ -1,12 +1,16 @@
 # droidctrl + automator sidecar — example compose.
 # Copy to compose.yml and customise for your host.
 #
-# The automator section here is intentionally minimal. The automator is a
-# separate project with its own source, dependencies, and configuration.
-# Clone it into ./automator/ and refer to its README for the full list of
-# volumes, environment variables, and .env settings required.
+# Use this file ONLY with the automator cloned into ./automator/ — the
+# `extends` below is read every time Compose loads the file, even when the
+# automator profile is off, so it fails if ./automator/compose.yml is
+# missing. For droidctrl on its own, use compose.example.yml instead.
 #
-#   https://github.com/crognlie/droidctrl-automator
+#   git clone https://github.com/crognlie/droidctrl-automator automator
+#
+# The automator is a separate project. Its own compose.yml owns its build,
+# volumes, and settings (in ./automator/.env); this file only adds what is
+# specific to running it next to droidctrl. See the automator README.
 #
 # Start stream only:         docker compose up -d
 # Start stream + automator:  docker compose --profile automator up -d
@@ -35,24 +39,16 @@ services:
       - ${ADB_KEY_DIR:-${HOME}/.android}/adbkey:/root/.android/adbkey:ro
       - ${ADB_KEY_DIR:-${HOME}/.android}/adbkey.pub:/root/.android/adbkey.pub:ro
 
-  # Automator sidecar — requires the automator repo cloned into ./automator/.
-  # See https://github.com/crognlie/droidctrl-automator for full setup.
+  # Automator sidecar: build, mounts, and settings come from
+  # ./automator/compose.yml; only droidctrl-specific bits are set here.
   automator:
+    extends:
+      file: ./automator/compose.yml
+      service: automator
     profiles: ["automator"]
-    build: ./automator
     container_name: droidctrl-automator
-    restart: unless-stopped
     depends_on:
       - stream
-    env_file:
-      - path: ./automator/.env
-        required: false
-    environment:
-      - ADB_SERVER_SOCKET=tcp:droidctrl:5037
-    volumes:
-      - ${ADB_KEY_DIR:-${HOME}/.android}/adbkey:/root/.android/adbkey:ro
-      - ${ADB_KEY_DIR:-${HOME}/.android}/adbkey.pub:/root/.android/adbkey.pub:ro
-      # Additional volumes are automator-specific — see the automator repo's README.
 
 networks:
   default:
