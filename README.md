@@ -89,7 +89,8 @@ and [`compose.yml`](compose.yml) for the `default_bridge` external network refer
 | `ADB_KEY_DIR` | Host path containing `adbkey` + `adbkey.pub` | `$HOME/.android` |
 | `SCREEN_WIDTH` | Phone screen width in pixels (`adb shell wm size`) | `1080` |
 | `SCREEN_HEIGHT` | Phone screen height in pixels | `2400` |
-| `PORT` | Host-side port to expose the player on | `6080` |
+| `PORT` | Player port, bound on `127.0.0.1` only | `6080` |
+| `DROIDCTRL_TOKEN` | Optional cookie/header token. Unset means off | *(unset)* |
 | `USB_RESET_VID` | USB vendor ID for wedge recovery (hex, no `0x`). `18d1` = Google Pixel | `18d1` |
 | `REVERSE_TETHER` | Route phone internet through the container via gnirehtet | `false` |
 | `BIT_RATE` | Screenrecord bitrate ceiling (e.g. `4M`, `8M`, `16M`) | `8M` |
@@ -103,8 +104,10 @@ and survive container restarts (saved in `./data/stream_settings.json`).
   No server-side decode or re-encode; the phone's hardware encoder does the work.
 - **Live stats** — fps and bandwidth in the status bar with 8-second rolling average,
   plus native → display resolution and codec string.
-- **Mouse input** — click to tap, click-drag to swipe (duration matches your drag
-  speed, so fast flicks register as flings on the phone), scroll wheel to scroll.
+- **Pointer input** — the browser streams pointer down, move, and up over the
+  WebSocket, and the phone runs `input motionevent`, so a drag follows the
+  path you draw. A short click is down+up. The scroll wheel sends one swipe
+  on that socket, or `GET /swipe` if the socket is down.
 - **Keyboard input** — printable ASCII characters forwarded via `adb shell input text`.
 - **Navigation bar** — Home (○) and Recent apps (□) buttons in a sidebar to the
   right of the screen. Automators can add custom buttons and toggles; see
@@ -203,12 +206,25 @@ Verify: `docker exec droidctrl adb shell ip route show` — look for `default vi
   the cable; Android sometimes reverts to charging-only mode after a host reboot.
 - **Phone not detected after host reboot**: the container recovers automatically
   once the phone re-enumerates. Replug the cable if it stays offline.
-- **Scroll wheel not working**: the scroll wheel sends `adb shell input swipe`
-  via port 6081. Confirm the Caddy `handle /droidctrl/swipe` block is present
-  and pointing at `droidctrl:6081`.
+- **Scroll wheel not working**: the wheel prefers the WebSocket. If that socket
+  is down it falls back to `adb shell input swipe` via port 6081. Confirm the
+  Caddy `handle /droidctrl/swipe` block is present and pointing at `droidctrl:6081`.
 
 ## Security
 
 The container runs `privileged: true` with `/dev/bus/usb` passthrough — required
-for ADB over USB. Treat the host as if anything on it can reach the phone. Do not
-expose port 6080 publicly without a reverse proxy and authentication in front of it.
+for ADB over USB. Treat the host as if anything on it can reach the phone.
+
+The published player port is `127.0.0.1` only. ADB (`5037`) and the swipe port
+(`6081`) are not published; Caddy and the automator reach them on the Docker
+network. The automator stays on `ws://droidctrl:6080` inside that bridge.
+
+For a Cloudflare tunnel, put [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/policies/)
+(Zero Trust) on the tunnel hostname. One Access application should cover the
+whole site: the player page, the WebSocket upgrade, and Caddy's `/droidctrl/swipe`
+path to port 6081. An email or OTP policy is enough. Access is a dashboard
+setting; this repo does not add a password to the existing tailnet URL.
+
+`DROIDCTRL_TOKEN` is an optional second check. When it is set, requests must
+send the `X-Droidctrl-Token` header or a `droidctrl_token` cookie. When it is
+unset, the check is off. Do not put the token in a query string.
