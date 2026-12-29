@@ -91,6 +91,7 @@
       background: rgba(80,200,100,.2); border-color: rgba(80,200,100,.5); color: #7ded90;
     }
     .nav-btn.toggle-on:hover { background: rgba(80,200,100,.3); }
+    .nav-btn:disabled { opacity: .4; cursor: default; }
     #sidebar hr { width: 28px; border: none; border-top: 1px solid rgba(255,255,255,.15); margin: 4px 0; }
     /* Toggle modal */
     #toggle-modal {
@@ -155,14 +156,14 @@
       white-space: nowrap; pointer-events: none;
       opacity: 0; transition: opacity .15s;
     }
-    .nav-btn:hover::after { opacity: 1; }
+    .nav-btn:hover::after, .nav-btn:focus-visible::after { opacity: 1; }
   </style>
 </head>
 <body>
   <div id="status">
     <span id="stattext">connecting…</span>
     <span id="cursorinfo"></span>
-    <span id="version">v31</span>
+    <span id="version">v32</span>
   </div>
   <div id="viewport">
     <div id="canvas-area">
@@ -187,6 +188,11 @@
           </svg>
         </button>
         <hr>
+        <button type="button" class="nav-btn" id="connection-btn" data-tip="Disconnect stream" aria-label="Disconnect stream">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M12 2v10M6.5 5.5a8.5 8.5 0 1 0 11 0"/>
+          </svg>
+        </button>
         <button class="nav-btn" id="stream-btn" data-tip="Stream settings">
           <img src="/droidctrl/icons/droidctrl-32x32.png" style="width:22px;height:22px">
         </button>
@@ -496,6 +502,7 @@ function updateModalRow(row, state) {
 }
 
 const sidebar = document.getElementById('sidebar');
+const connectionBtn = document.getElementById('connection-btn');
 
 function applyItemStates(states) {
   for (const [id, val] of Object.entries(states)) {
@@ -536,7 +543,7 @@ sidebar.addEventListener('click', e => {
   }
   closeToggleModal();
   closeStreamModal();
-  if (btn.dataset.kc) {
+  if (btn.dataset.kc && !_manuallyDisconnected) {
     fetch(`/droidctrl/keyevent?code=${btn.dataset.kc}`).catch(() => {});
   }
 }, { capture: true });
@@ -765,10 +772,10 @@ function handleNal(nal) {
 // ---------------------------------------------------------------------------
 // WebSocket — auto-reconnect, URL derived from current page path
 // ---------------------------------------------------------------------------
-// Module-level watchdog so openDecoder's output callback can reset it.
 let _watchdog = null;
 function resetWatchdog() {
   clearTimeout(_watchdog);
+  if (_manuallyDisconnected) return;
   // Background tabs throttle timers, and a 15s timeout used to close a
   // still-good socket while you were on another tab. While hidden, wait
   // out the grace window before treating silence as a dead stream.
@@ -784,9 +791,11 @@ function resetWatchdog() {
   }, limit);
 }
 let _activeWs = null;
+let _manuallyDisconnected = false;
 let _reconnectDelay = 1000;
 let _connectGen = 0;
 let _reconnectTimer = null;
+let _reconnectCountdown = null;
 // A joiner that receives video bytes but no SPS cannot configure the
 // decoder. Close once so the reconnect restarts the stream; a second miss
 // stays put instead of looping.
@@ -823,6 +832,7 @@ let _lastDataAt = 0;
 let _visToken = 0;
 
 function _forceReconnect() {
+  if (_manuallyDisconnected) return;
   if (!_activeWs || _activeWs.readyState === WebSocket.CLOSED) {
     connect();
   } else {
@@ -844,6 +854,7 @@ function _keepStream(ws) {
 }
 
 document.addEventListener('visibilitychange', () => {
+  if (_manuallyDisconnected) return;
   if (document.hidden) {
     _hiddenAt = performance.now();
     resetWatchdog();
@@ -862,7 +873,7 @@ document.addEventListener('visibilitychange', () => {
   // paying for a reconnect.
   if (ws && ws.readyState === WebSocket.OPEN && hiddenFor <= HIDDEN_GRACE_MS) {
     setTimeout(() => {
-      if (token !== _visToken || document.hidden) return;
+      if (token !== _visToken || ws !== _activeWs || document.hidden) return;
       if (_streamLooksLive(ws)) { _keepStream(ws); return; }
       _forceReconnect();
     }, 800);
@@ -875,14 +886,54 @@ window.addEventListener('pageshow', e => {
   if (e.persisted) _forceReconnect();
 });
 
-function connect() {
-  const gen = ++_connectGen;
+function clearReconnectTimers() {
   clearTimeout(_reconnectTimer);
+  clearInterval(_reconnectCountdown);
+}
+
+function closeStreamSocket() {
+  clearTimeout(_watchdog);
+  clearTimeout(_noSpsTimer);
+  _noSpsTimer = null;
   if (_activeWs) {
     const old = _activeWs;
+    _activeWs = null;
     old.onopen = old.onmessage = old.onerror = old.onclose = null;
     try { old.close(); } catch {}
   }
+  closeDecoder();
+}
+
+function updateConnectionButton() {
+  const action = _manuallyDisconnected ? 'Connect stream' : 'Disconnect stream';
+  connectionBtn.dataset.tip = action;
+  connectionBtn.setAttribute('aria-label', action);
+  connectionBtn.classList.toggle('toggle-on', !_manuallyDisconnected);
+  for (const btn of sidebar.querySelectorAll('[data-kc], #screenshot-btn')) {
+    btn.disabled = _manuallyDisconnected;
+  }
+}
+
+function disconnect() {
+  cancelPendingInput();
+  _manuallyDisconnected = true;
+  ++_connectGen;
+  ++_visToken;
+  clearReconnectTimers();
+  closeStreamSocket();
+  _hiddenAt = null;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  streaminfo.textContent = '—';
+  stattext.textContent = 'disconnected';
+  updateConnectionButton();
+}
+
+function connect() {
+  if (_manuallyDisconnected) return;
+  const gen = ++_connectGen;
+  clearReconnectTimers();
+  closeStreamSocket();
+  _lastDataAt = -Infinity;
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const ws = new WebSocket(`${proto}//${location.host}/droidctrl/ws`);
   ws.binaryType = 'arraybuffer';
@@ -943,20 +994,17 @@ function connect() {
   };
   ws.onclose = () => {
     if (gen !== _connectGen) return;
-    clearTimeout(_noSpsTimer);
-    _noSpsTimer = null;
-    closeDecoder();
+    closeStreamSocket();
     const delay = _reconnectDelay;
     _reconnectDelay = Math.min(_reconnectDelay * 2, 30000);
     let remaining = Math.round(delay / 1000);
     stattext.textContent = `reconnecting in ${remaining}s…`;
-    const countdown = setInterval(() => {
+    _reconnectCountdown = setInterval(() => {
       remaining--;
       if (remaining > 0) stattext.textContent = `reconnecting in ${remaining}s…`;
-      else clearInterval(countdown);
+      else clearInterval(_reconnectCountdown);
     }, 1000);
     _reconnectTimer = setTimeout(() => {
-      clearInterval(countdown);
       if (gen === _connectGen) connect();
     }, delay);
   };
@@ -965,7 +1013,20 @@ function connect() {
 
 if (!('VideoDecoder' in window)) {
   stattext.textContent = 'WebCodecs not supported — requires Chrome 94+ or Edge 94+';
+  connectionBtn.disabled = true;
 } else {
+  updateConnectionButton();
+  connectionBtn.addEventListener('click', () => {
+    if (!_manuallyDisconnected) {
+      disconnect();
+      return;
+    }
+    _manuallyDisconnected = false;
+    _reconnectDelay = 1000;
+    _spsRetryArmed = true;
+    updateConnectionButton();
+    connect();
+  });
   connect();
 }
 
@@ -986,7 +1047,7 @@ function phoneCoords(clientX, clientY) {
 }
 
 function wsSendInput(obj) {
-  if (_activeWs && _activeWs.readyState === WebSocket.OPEN) {
+  if (!_manuallyDisconnected && _activeWs?.readyState === WebSocket.OPEN) {
     _activeWs.send(JSON.stringify(obj));
     return true;
   }
@@ -1026,7 +1087,7 @@ function finishGesture(e, kind) {
 }
 
 canvas.addEventListener('pointerdown', e => {
-  if (!e.isPrimary) return;
+  if (_manuallyDisconnected || !e.isPrimary) return;
   if (e.pointerType === 'mouse' && e.button !== 0) return;
   e.preventDefault();
   canvas.setPointerCapture(e.pointerId);
@@ -1042,6 +1103,7 @@ canvas.addEventListener('pointerdown', e => {
 });
 
 canvas.addEventListener('pointermove', e => {
+  if (_manuallyDisconnected) return;
   const p = phoneCoords(e.clientX, e.clientY);
   clearTimeout(cursorClearTimer);
   cursorinfo.textContent = `(${p.x}, ${p.y})`;
@@ -1077,7 +1139,8 @@ const KEY_MAP = {
   'ArrowRight':  22,   // KEYCODE_DPAD_RIGHT
 };
 window.addEventListener('keydown', e => {
-  if (e.target.tagName === 'SELECT' || e.target.tagName === 'INPUT') return;
+  if (_manuallyDisconnected || e.target === connectionBtn
+      || e.target.tagName === 'SELECT' || e.target.tagName === 'INPUT') return;
   if (e.ctrlKey || e.metaKey) return;
   const kc = KEY_MAP[e.key];
   if (kc) {
@@ -1092,7 +1155,23 @@ window.addEventListener('keydown', e => {
 
 // Wheel → one swipe. Prefer the WebSocket; HTTP /swipe if the socket is down.
 let wsa = 0, wlx = 540, wly = 1200, wTimer = null;
+
+function cancelPendingInput() {
+  if (gesture) {
+    const g = gesture;
+    gesture = null;
+    if (!g.viaHttp)
+      wsSendInput({input: 'cancel', x: g.x, y: g.y, space: 'stream'});
+    if (canvas.hasPointerCapture(g.id)) canvas.releasePointerCapture(g.id);
+  }
+  clearTimeout(wTimer);
+  wsa = 0;
+  clearTimeout(cursorClearTimer);
+  cursorinfo.textContent = '';
+}
+
 canvas.addEventListener('wheel', e => {
+  if (_manuallyDisconnected) return;
   e.preventDefault();
   const p = phoneCoords(e.clientX, e.clientY);
   wlx = p.x; wly = p.y;
