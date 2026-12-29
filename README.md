@@ -112,6 +112,9 @@ and survive container restarts (saved in `./data/stream_settings.json`).
 - **Navigation bar** — Home (○) and Recent apps (□) buttons in a sidebar to the
   right of the screen. Automators can add custom buttons and toggles; see
   [Sidebar API](#sidebar-api--automator-hook).
+- **Connect / Disconnect** — the power button in the right sidebar stops this
+  tab's video and phone input until you reconnect. Other viewers and the
+  automator keep running.
 - **Stays awake on USB** — `svc power stayon usb` is set at startup.
 - **Auto-reconnect** — if the phone disconnects, the container waits and retries
   with USB wedge recovery (`USBDEVFS_RESET` + ADB server restart).
